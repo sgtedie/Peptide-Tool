@@ -1199,6 +1199,10 @@ select {
     <div class="card-title" id="today-title">Today</div>
     <div id="today-list"></div>
   </div>
+  <div class="card" id="notif-card">
+    <div class="card-title">🔔 Dose Reminders</div>
+    <div id="notif-body"></div>
+  </div>
   <div class="card">
     <div class="card-title">Your Vials</div>
     <div id="vial-list"></div>
@@ -1876,7 +1880,7 @@ function switchTab(id, el) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active');
   if (el) el.classList.add('active');
-  if (id === 'today') renderToday();
+  if (id === 'today') { renderToday(); renderNotifCard(); }
 }
 
 // ─────────────────────────────────────────────────────────
@@ -4214,6 +4218,7 @@ async function onAuthChange(session) {
     document.getElementById('login-gate').classList.add('hidden');
     if (demoMode) { demoMode = false; document.getElementById('demo-banner').style.display = 'none'; document.removeEventListener('click', _demoClickHandler, true); }
     updateAccountUI(true);
+    renderNotifCard();
     if (_loadedUserId !== currentUser.id) await loadProfiles();
   } else {
     _loadedUserId = null;
@@ -4892,6 +4897,150 @@ function downloadIcs() {
   showToast('🔔 Open the file to add reminders to your calendar');
 }
 
+
+// ─────────────────────────────────────────────────────────
+// PUSH NOTIFICATIONS (dose reminders)
+// ─────────────────────────────────────────────────────────
+const PUSH_FN_URL = SUPA_URL + '/functions/v1/send-dose-reminders';
+const VAPID_PUBLIC_KEY = 'BNT1Ic-0gvLCr7bUauim4gx-NWYv7K5E7PoVjSltrYlJRGdteaEXebFKPGwmtm5v19LUeYNbvtkucNFf05IG4cw';
+let _swReg = null;
+let _pushSub = null;   // this device's subscription, if any
+
+const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+function b64ToUint8(b64) {
+  const pad = '='.repeat((4 - b64.length % 4) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+
+async function initPush() {
+  if (!('serviceWorker' in navigator)) return;
+  try {
+    _swReg = await navigator.serviceWorker.register('/sw.js');
+    if ('PushManager' in window) _pushSub = await _swReg.pushManager.getSubscription();
+  } catch (e) { console.error('SW register error:', e); }
+  renderNotifCard();
+}
+
+function reminderTimes() {
+  return {
+    am: document.getElementById('n-am-time')?.value || document.getElementById('s-am-time')?.value || '08:00',
+    pm: document.getElementById('n-pm-time')?.value || document.getElementById('s-pm-time')?.value || '20:00',
+  };
+}
+
+async function onReminderTimeChange(which, val) {
+  // keep the Scheduler's calendar-export times in sync
+  const other = document.getElementById(which === 'am' ? 's-am-time' : 's-pm-time');
+  if (other) other.value = val;
+  saveReminderTimes();
+  if (_pushSub && currentUser) {
+    const t = reminderTimes();
+    const { error } = await _supa.from('push_subscriptions').update({ am_time: t.am, pm_time: t.pm, updated_at: new Date().toISOString() })
+      .eq('endpoint', _pushSub.endpoint);
+    showToast(error ? 'Could not save reminder time' : '🔔 Reminder time saved');
+  }
+}
+
+async function enablePush() {
+  if (!currentUser) { showToast('Sign in to turn on reminders'); return; }
+  const btn = document.getElementById('n-enable-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Turning on…'; }
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { renderNotifCard(); return; }
+    if (!_swReg) _swReg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    _pushSub = await _swReg.pushManager.getSubscription() ||
+      await _swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToUint8(VAPID_PUBLIC_KEY) });
+    const j = _pushSub.toJSON();
+    const t = reminderTimes();
+    const { error } = await _supa.from('push_subscriptions').upsert({
+      user_id: currentUser.id, endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Denver',
+      am_time: t.am, pm_time: t.pm, user_agent: navigator.userAgent.slice(0, 200), updated_at: new Date().toISOString(),
+    }, { onConflict: 'endpoint' });
+    if (error) throw error;
+    showToast('🔔 Dose reminders are on');
+    sendTestPush(true);
+  } catch (e) {
+    console.error('enablePush error:', e);
+    showToast('Could not turn on reminders');
+  }
+  renderNotifCard();
+}
+
+async function disablePush() {
+  try {
+    if (_pushSub) {
+      const endpoint = _pushSub.endpoint;
+      await _pushSub.unsubscribe();
+      await _supa.from('push_subscriptions').delete().eq('endpoint', endpoint);
+    }
+  } catch (e) { console.error(e); }
+  _pushSub = null;
+  showToast('Reminders turned off on this device');
+  renderNotifCard();
+}
+
+async function sendTestPush(quiet) {
+  try {
+    const { data: { session } } = await _supa.auth.getSession();
+    const r = await fetch(PUSH_FN_URL, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + session.access_token, apikey: SUPA_KEY }, body: '{"test":true}' });
+    const j = await r.json();
+    if (!quiet) showToast(r.ok && j.results?.includes('sent') ? '📨 Test sent. Check your notifications' : 'Test failed: ' + (j.error || 'unknown'));
+  } catch (e) { if (!quiet) showToast('Test failed'); }
+}
+
+function renderNotifCard() {
+  const el = document.getElementById('notif-body');
+  if (!el) return;
+  const t = reminderTimes();
+  const times = `
+    <div class="field-row" style="margin:12px 0 0">
+      <div class="field-wrap" style="margin-bottom:0"><label>☀️ Morning</label>
+        <input type="time" id="n-am-time" value="${t.am}" onchange="onReminderTimeChange('am', this.value)"></div>
+      <div class="field-wrap" style="margin-bottom:0"><label>🌙 Evening</label>
+        <input type="time" id="n-pm-time" value="${t.pm}" onchange="onReminderTimeChange('pm', this.value)"></div>
+    </div>`;
+  if (!currentUser) { el.innerHTML = `<div class="vc-meta">Sign in to get reminders when doses are due.</div>`; return; }
+  if (isIOS() && !isStandalone()) {
+    el.innerHTML = `<div class="vc-meta" style="line-height:1.6">On iPhone, reminders work from the home-screen app:<br>
+      1. Tap the <strong>Share</strong> button <span style="font-size:15px">⎋</span> in Safari<br>
+      2. Choose <strong>Add to Home Screen</strong><br>
+      3. Open Freedom Vial from your home screen and turn reminders on here.</div>`;
+    return;
+  }
+  if (!pushSupported()) { el.innerHTML = `<div class="vc-meta">This browser doesn't support notifications. Try Chrome, Edge, or Safari on a phone.</div>`; return; }
+  if (Notification.permission === 'denied') {
+    el.innerHTML = `<div class="vc-meta">Notifications are blocked for Freedom Vial. Allow them in your browser or phone settings, then come back here.</div>`;
+    return;
+  }
+  if (_pushSub && Notification.permission === 'granted') {
+    el.innerHTML = `<div style="font-size:13px;font-weight:700;color:var(--green)">🔔 On for this device</div>
+      <div class="vc-meta">You'll get a reminder at these times on days you have a dose. Doses you've already checked off are skipped.</div>
+      ${times}
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="mini-btn" onclick="sendTestPush()">📨 Send a test</button>
+        <button class="mini-btn" onclick="disablePush()">Turn off</button>
+      </div>`;
+  } else {
+    el.innerHTML = `<div class="vc-meta">Get a notification when it's time for your morning or evening dose.</div>
+      ${times}
+      <button class="auth-submit" id="n-enable-btn" style="margin-top:12px" onclick="enablePush()">🔔 Turn On Dose Reminders</button>`;
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  initPush();
+  if (new URLSearchParams(location.search).get('tab') === 'today') {
+    setTimeout(() => switchTab('today', document.getElementById('tab-today')), 0);
+    _autoTodayDone = true;
+  }
+});
 
 // ─────────────────────────────────────────────────────────
 // PEPTIDE COMBOBOX
